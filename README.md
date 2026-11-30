@@ -146,7 +146,7 @@ This is **self-application**, not full compiler self-hosting. Building
 exists, APEBind's ordinary inspect/schema/generate pipeline can be applied to
 itself repeatedly.
 
-## What v0.6.0 includes
+## What APEBind includes
 
 - APE v0.1 header detection.
 - Recursive `--help` discovery for nested command trees.
@@ -477,7 +477,7 @@ The backend tests are separated under `tests/generation/`. Python tests build/in
 
 The repository also tests APEBind's self-application property: `apebind.com` inspects itself, generates a typed binding for itself, and that generated binding invokes the bundled `apebind.com` to generate another binding generation.
 
-## Current v0.4 boundary
+## Current boundary
 
 Implemented:
 
@@ -485,10 +485,13 @@ Implemented:
 APE -> inspect -> YAML/JSON schema -> Python / Node / Java SDK -> bundled APE subprocess
 ```
 
+The generated Node.js runtime also runs the bundled APE through any other `APEHost`, for example a WebAssembly Linux guest in a browser.
+
 Not implemented yet:
 
 - .NET, Rust, Go, C, or other language backends.
 - Event transports other than runtime-owned JSONL files, such as HTTP hooks.
+- A bundled non-Node.js `APEHost`; a host for another environment is supplied by the application.
 - Generic ELF/Mach-O/PE packaging.
 - Machine-readable Usage Spec / CLI Spec importers.
 - Framework-specific introspection plugins.
