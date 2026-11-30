@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,12 +59,137 @@ def test_node_backend_generates_dependency_free_esm_project(
     assert package['types'] == './src/index.d.ts'
     assert (output_directory / 'src' / 'bin' / 'fixture.com').is_file()
 
-    runtime = (output_directory / 'src' / '_runtime.js').read_text(encoding='utf-8')
-    client = (output_directory / 'src' / 'client.js').read_text(encoding='utf-8')
+    source_directory = output_directory / 'src'
+    host = (source_directory / '_host_node.js').read_text(encoding='utf-8')
+    client = (source_directory / 'client.js').read_text(encoding='utf-8')
+    operations = (source_directory / '_operations.js').read_text(encoding='utf-8')
+    binary_sha256 = hashlib.sha256(fixture_ape_path.read_bytes()).hexdigest()
 
-    assert 'windowsHide: false' in runtime
-    assert 'statSync(this._binaryPath).mode & 0o111' in runtime
+    assert 'windowsHide: false' in host
+    assert 'statSync(this._binaryPath).mode & 0o111' in host
     assert '\n\n\nexport async function' not in client
+    assert f"BINARY_SHA256 = '{binary_sha256}'" in operations
+
+
+def test_node_backend_keeps_runtime_and_operations_platform_neutral(
+    tmp_path: Path,
+    fixture_ape_path: Path,
+):
+    output_directory = generate_fixture(tmp_path, fixture_ape_path)
+    source_directory = output_directory / 'src'
+
+    for module_name in ('_runtime.js', '_operations.js'):
+        source = (source_directory / module_name).read_text(encoding='utf-8')
+        imports = [line for line in source.splitlines() if line.startswith('import ')]
+
+        assert all("from './" in line for line in imports), (module_name, imports)
+        assert re.search(r'(?<![\w.])process\.\w', source) is None, module_name
+        assert 'Buffer' not in source, module_name
+
+
+def test_node_binding_runs_on_a_web_stream_host(
+    tmp_path: Path,
+    fixture_ape_path: Path,
+):
+    """A host whose streams are WHATWG ReadableStreams, as a browser host provides."""
+    output_directory = generate_fixture(tmp_path, fixture_ape_path)
+    completed = run_node(
+        output_directory,
+        """
+import { spawn } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { NodeAPEHost } from './src/_host_node.js';
+import { BINARY_URL, createBinding } from './src/_operations.js';
+
+class WebStreamChild {
+  constructor(child) {
+    this._child = child;
+    this._streams = {
+      stdout: Readable.toWeb(child.stdout),
+      stderr: Readable.toWeb(child.stderr),
+    };
+    this.exited = new Promise((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+  }
+
+  get pid() {
+    return this._child.pid;
+  }
+
+  get stdout() {
+    return this._streams.stdout;
+  }
+
+  get stderr() {
+    return this._streams.stderr;
+  }
+
+  get exitCode() {
+    return this._child.exitCode;
+  }
+
+  kill(signal) {
+    this._child.kill(signal);
+  }
+
+  collectText(streamName) {
+    const [collected, exposed] = this._streams[streamName].tee();
+    this._streams[streamName] = exposed;
+    const chunks = [];
+    const decoder = new TextDecoder();
+    void (async () => {
+      for await (const chunk of collected) {
+        chunks.push(decoder.decode(chunk, { stream: true }));
+      }
+    })();
+    return () => chunks.join('');
+  }
+
+  discardStdout() {
+    void this._streams.stdout.cancel();
+  }
+
+  pipeInput() {
+    throw new Error('input is not used by this test');
+  }
+
+  isClosedInputError() {
+    return false;
+  }
+
+  releaseInput() {}
+}
+
+class WebStreamHost extends NodeAPEHost {
+  spawn(argv, options) {
+    const launch = this._launchCommand(argv);
+    return new WebStreamChild(spawn(launch.command, launch.args, {
+      env: this.environment(options.envUnset),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+  }
+}
+
+const binding = createBinding(new WebStreamHost(fileURLToPath(BINARY_URL)));
+const session = await binding.serve({ message: 'web' });
+const link = session.result;
+await session.stop();
+
+console.log(JSON.stringify({
+  echo: await binding.echo({ text: ['through', 'web'] }),
+  link,
+  returnCode: session.returnCode,
+}));
+""",
+    )
+
+    assert json.loads(completed.stdout) == {
+        'echo': 'through web',
+        'link': 'https://example.test/web',
+        'returnCode': 0,
+    }
 
 
 def test_node_backend_runs_oneshot_json_raw_and_persistent_operations(
@@ -109,8 +236,9 @@ def test_node_runtime_sends_raw_oneshot_input(
     completed = run_node(
         output_directory,
         """
+import { NodeAPEHost } from './src/_host_node.js';
 import { APEClient } from './src/_runtime.js';
-const client = new APEClient(process.execPath, {});
+const client = new APEClient(new NodeAPEHost(process.execPath), {});
 const result = await client.raw(
   ['-e', 'process.stdin.pipe(process.stdout)'],
   { input: 'raw input' },
@@ -130,18 +258,16 @@ def test_node_runtime_streams_stdout_without_capturing_and_handles_early_stdin_e
     completed = run_node(
         output_directory,
         """
-import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
+import { NodeAPEHost } from './src/_host_node.js';
 import { ProcessSession } from './src/_runtime.js';
 
-const outputChild = spawn(process.execPath, [
-  '-e', 'process.stdout.write(Buffer.alloc(1024 * 1024, 255))',
-], { stdio: ['ignore', 'pipe', 'pipe'] });
+const host = new NodeAPEHost(process.execPath);
+const outputChild = host.spawn(['-e', 'process.stdout.write(Buffer.alloc(1024 * 1024, 255))']);
 const outputSession = new ProcessSession(
+  host,
   outputChild,
   ['output'],
-  null,
-  null,
   { captureStdout: false },
 );
 const chunks = [];
@@ -157,10 +283,11 @@ const source = Readable.from((async function* generate() {
     yield Buffer.alloc(64 * 1024);
   }
 })());
-const inputChild = spawn(process.execPath, [
-  '-e', 'process.stdin.destroy(); setTimeout(() => process.exit(0), 10)',
-], { stdio: ['pipe', 'pipe', 'pipe'] });
-const inputSession = new ProcessSession(inputChild, ['input']);
+const inputChild = host.spawn(
+  ['-e', 'process.stdin.destroy(); setTimeout(() => process.exit(0), 10)'],
+  { input: true },
+);
+const inputSession = new ProcessSession(host, inputChild, ['input']);
 inputSession._attachInput(source);
 await inputSession.wait();
 
@@ -225,13 +352,19 @@ def test_node_backend_unsets_configured_environment(
     completed = run_node(
         output_directory,
         """
+import { NodeAPEHost } from './src/_host_node.js';
 import { APEClient } from './src/_runtime.js';
-const client = new APEClient('unused', {}, { env_unset: ['APEBIND_TEST_SECRET'] });
-console.log(client._environment().APEBIND_TEST_SECRET === undefined);
+const client = new APEClient(
+  new NodeAPEHost(process.execPath),
+  {},
+  { env_unset: ['APEBIND_TEST_SECRET'] },
+);
+const result = await client.raw(['-e', 'console.log(process.env.APEBIND_TEST_SECRET ?? "unset")']);
+console.log(result.stdout.trim());
 """,
         environment,
     )
-    assert completed.stdout.strip() == 'true'
+    assert completed.stdout.strip() == 'unset'
 
 
 def test_node_backend_creates_client_with_private_environment_overrides(
@@ -244,7 +377,7 @@ def test_node_backend_creates_client_with_private_environment_overrides(
         """
 import { createClient } from './src/index.js';
 const client = createClient({ environment: { APEBIND_TEST_CLIENT: 'enabled' } });
-const environment = client._environment();
+const environment = client.client.host.environment();
 console.log(JSON.stringify({
   client: environment.APEBIND_TEST_CLIENT,
   process: process.env.APEBIND_TEST_CLIENT ?? null,
@@ -323,6 +456,7 @@ def test_node_runtime_supports_optional_value_flags(
     completed = run_node(
         output_directory,
         """
+import { NodeAPEHost } from './src/_host_node.js';
 import { APEClient } from './src/_runtime.js';
 const operation = {
   result: { format: 'command', option_flag: null },
@@ -340,7 +474,7 @@ const operation = {
     }],
   }],
 };
-const client = new APEClient('unused', {});
+const client = new APEClient(new NodeAPEHost('unused'), {});
 console.log(JSON.stringify({
   absent: client._buildArgv(operation, { label: null }, null),
   flag: client._buildArgv(operation, { label: true }, null),
@@ -363,8 +497,8 @@ def test_node_backend_generates_typed_event_contract(
     output_directory = tmp_path / 'generated-node-events'
 
     NodeGenerator().generate(event_spec, fixture_ape_path, output_directory)
-    declarations = (output_directory / 'src' / 'client.d.ts').read_text(encoding='utf-8')
-    client_source = (output_directory / 'src' / 'client.js').read_text(encoding='utf-8')
+    declarations = (output_directory / 'src' / '_operations.d.ts').read_text(encoding='utf-8')
+    operations_source = (output_directory / 'src' / '_operations.js').read_text(encoding='utf-8')
 
     assert 'export interface ServeProgressEvent' in declarations
     assert 'bytesSent: number;' in declarations
@@ -372,7 +506,7 @@ def test_node_backend_generates_typed_event_contract(
     assert 'export interface ServeEventMap' in declarations
     assert 'Promise<ProcessSession<ServeEventMap>>' in declarations
     assert 'events?:' not in declarations
-    assert '"runtime_role": "events"' in client_source
+    assert '"runtime_role": "events"' in operations_source
 
 
 def test_node_runtime_streams_jsonl_events(
@@ -391,10 +525,14 @@ def test_node_runtime_streams_jsonl_events(
         bytes_api_name='bytesSent',
     )
     source = f"""
+import {{ NodeAPEHost }} from './src/_host_node.js';
 import {{ APEClient }} from './src/_runtime.js';
 
 const operation = {json.dumps(operation)};
-const client = new APEClient({json.dumps(sys.executable)}, {{ transfer: operation }});
+const client = new APEClient(
+  new NodeAPEHost({json.dumps(sys.executable)}),
+  {{ transfer: operation }},
+);
 const received = [];
 
 const session = await client.invoke('transfer');
@@ -469,10 +607,14 @@ def test_node_runtime_rejects_invalid_event_field_types(
         bytes_api_name='bytesSent',
     )
     source = f"""
+import {{ NodeAPEHost }} from './src/_host_node.js';
 import {{ APEClient, APEEventError }} from './src/_runtime.js';
 
 const operation = {json.dumps(operation)};
-const client = new APEClient({json.dumps(sys.executable)}, {{ transfer: operation }});
+const client = new APEClient(
+  new NodeAPEHost({json.dumps(sys.executable)}),
+  {{ transfer: operation }},
+);
 const session = await client.invoke('transfer');
 
 let message = null;

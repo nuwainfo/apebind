@@ -4,7 +4,10 @@ export {
 {% for operation in operations %}  {{ operation.name }},
 {% endfor %}  raw,
 } from './client.js';
+export { BINARY_SHA256, BINARY_URL, createBinding } from './_operations.js';
+export { NodeAPEHost } from './_host_node.js';
 export {
+  APEClient,
   APEEvent,
   APEEventError,
   APEProcessError,

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -69,7 +70,12 @@ _JS_RESERVED_WORDS = {
 
 
 class NodeGenerator(TemplateLanguageBackend):
-    """Generate a dependency-free ESM Node.js package with TypeScript declarations."""
+    """Generate a dependency-free ESM package with TypeScript declarations.
+
+    `_runtime.js` and `_operations.js` import nothing platform-specific, so another
+    APEHost can run the same binding outside Node.js; `client.js` binds them to
+    the Node.js host in `_host_node.js`.
+    """
 
     def __init__(self):
         super().__init__('node')
@@ -249,14 +255,20 @@ class NodeGenerator(TemplateLanguageBackend):
             'metadata': metadata,
         }
 
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        with path.open('rb') as source:
+            return hashlib.file_digest(source, 'sha256').hexdigest()
+
     @classmethod
-    def _context(cls, model: BindingModel) -> dict[str, Any]:
+    def _context(cls, model: BindingModel, ape_path: Path) -> dict[str, Any]:
         operations = [cls._operation_context(operation) for operation in model.operations]
 
         return {
             'package_name': cls._normalize_package_name(model.distribution_name),
             'distribution_name': model.distribution_name,
             'binary_name': model.binary_name,
+            'binary_sha256': cls._sha256(ape_path),
             'operations': operations,
             'operations_json': json.dumps(
                 {item['name']: item['metadata'] for item in operations},
@@ -272,7 +284,7 @@ class NodeGenerator(TemplateLanguageBackend):
 
     def generate(self, spec: APEBindSpec, ape_path: Path, output_directory: Path) -> None:
         model = self._prepare(spec, ape_path)
-        context = self._context(model)
+        context = self._context(model, ape_path)
         source_directory = output_directory / 'src'
 
         self._render('package.json.j2', output_directory / 'package.json', context)
@@ -282,6 +294,10 @@ class NodeGenerator(TemplateLanguageBackend):
         self._render('client.js.j2', source_directory / 'client.js', context)
         self._render('client.d.ts.j2', source_directory / 'client.d.ts', context)
 
+        self._render('operations.js.j2', source_directory / '_operations.js', context)
+        self._render('operations.d.ts.j2', source_directory / '_operations.d.ts', context)
+        self._render('host_node.js.j2', source_directory / '_host_node.js', context)
+        self._render('host_node.d.ts.j2', source_directory / '_host_node.d.ts', context)
         self._render('runtime.js.j2', source_directory / '_runtime.js', context)
         self._render('runtime.d.ts.j2', source_directory / '_runtime.d.ts', context)
 

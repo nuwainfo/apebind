@@ -146,7 +146,7 @@ This is **self-application**, not full compiler self-hosting. Building
 exists, APEBind's ordinary inspect/schema/generate pipeline can be applied to
 itself repeatedly.
 
-## What v0.5.2 includes
+## What v0.6.0 includes
 
 - APE v0.1 header detection.
 - Recursive `--help` discovery for nested command trees.
@@ -156,7 +156,7 @@ itself repeatedly.
 - Strict YAML or JSON schema loading/dumping.
 - CLI grammar and public library operations modeled separately.
 - Python, Node.js, and Java package generation with the same APE bundled as package data.
-- Generated runtime with no dependency on APEBind.
+- Generated runtime with no dependency on APEBind. The Node.js runtime is platform-neutral: processes and files go through an `APEHost`, so the same binding runs outside Node.js (for example in a browser) with another host.
 - One-shot execution with command/text/JSON/JSON-file results.
 - Persistent process sessions with JSON-file readiness, stdout iteration, stop/wait/cleanup, and non-zero-exit exceptions.
 - Runtime-owned JSONL event channels with event discrimination, field projection, listener replay, history, and lifecycle error propagation.
@@ -338,6 +338,17 @@ await session.done;
 ```
 
 Schema `snake_case` API names are projected to normal JavaScript `camelCase`; for example `json_value` becomes `jsonValue()` and `bytes_processed` becomes `bytesProcessed`. The `javascript`, `js`, and `nodejs` language names are aliases of `node`.
+
+The generated runtime does not depend on Node.js. `src/_runtime.js` and `src/_operations.js` import nothing platform-specific; process launch, runtime files and streams go through an `APEHost` (its contract is in `_runtime.d.ts`). `src/_host_node.js` provides `NodeAPEHost`, and `src/client.js` binds the operations to it. Another JavaScript environment, such as a browser running the APE in a WebAssembly Linux guest, supplies its own host:
+
+```js
+import { BINARY_SHA256, BINARY_URL, createBinding } from 'fixturebind/src/_operations.js';
+
+const fixture = createBinding(myHost);
+console.log(await fixture.echo({ text: ['from', 'another', 'host'] }));
+```
+
+`BINARY_URL` points at the bundled APE and `BINARY_SHA256` is its digest, so a host that downloads the binary can verify it.
 
 ### A fun example: use `python.com` from Node.js
 

@@ -60,6 +60,12 @@ instances created from a runtime; `defaults()` is the bundled APE launched throu
 platform shell. The generated Java runtime avoids APIs missing on Android API 26 and
 resolves `ProcessHandle` reflectively, so the same classes run inside an Android app.
 
+The Node.js backend keeps the same separation in JavaScript: the runtime
+(`_runtime.js`) and the operation table (`_operations.js`) are platform-neutral,
+and an `APEHost` owns launching the APE, reading runtime-owned files and adapting
+streams. `NodeAPEHost` (`_host_node.js`) is the bundled host; `createBinding(host)`
+binds the operations to any other.
+
 The current backends are Python, Node.js, and Java. Their projects and runtimes
 use only the target platform's standard facilities: Python standard library,
-`node:*` modules, and Java 17 respectively.
+`node:*` modules (only in the Node.js host), and Java 17 respectively.
